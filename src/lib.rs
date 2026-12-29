@@ -1,13 +1,13 @@
 #![forbid(unsafe_code)]
 pub fn validate(bytes: &[u8]) -> Result<(), &'static str> {
-    if bytes.len() > 65536 || !bytes.starts_with(b"ATAB\0") { return Err("header or size"); }
+    if bytes.len() > 65536 || !bytes.starts_with(b"ATAB") || !matches!(bytes.get(4), Some(0 | 1)) { return Err("header or size"); }
     let mut i = 5;
     let mut depth = 0usize;
     while i < bytes.len() {
         let op = bytes[i]; i += 1;
         match op {
             1 => { if bytes.len() - i < 4 { return Err("truncated"); } i += 4; depth += 1; if depth > 256 { return Err("depth"); } }
-            2 => { if depth < 2 { return Err("underflow"); } depth -= 1; }
+            2..=7 if op == 2 || bytes[4] == 1 => { if depth < 2 { return Err("underflow"); } depth -= 1; }
             255 => return if depth == 1 && i == bytes.len() { Ok(()) } else { Err("return") },
             _ => return Err("opcode"),
         }
