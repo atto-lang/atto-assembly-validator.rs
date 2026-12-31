@@ -7,16 +7,26 @@ pub enum Step {
     Loop, BreakIf, EndLoop,
     /// v4 host calls. Actors are named by a slot in a table the guest cannot address.
     Spawn(u8), Send, Stop,
+    /// v5. The four bytes this turn received.
+    Input,
+    /// v5. Sequentially consistent, four bytes, naturally aligned.
+    AtomicLoad, AtomicStore, AtomicRmw(Rmw), AtomicCas,
 }
+
+/// What an atomic update does. Each gives the value that was there before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rmw { Add, And, Or, Xor, Swap }
 
 /// Number of actor slots each v4 actor owns.
 pub const ACTOR_SLOTS: u32 = 16;
 
-/// A validated v4 program.
+/// A validated v4 or v5 program.
 #[derive(Clone, Debug)]
 pub struct Program {
     /// Guest memory in bytes, a power of two from 256 to 1 MiB.
     pub memory: u32,
+    /// Turns of one actor may overlap. Always false for v4, whose input arrives in shared memory.
+    pub parallel: bool,
     pub steps: Vec<Step>,
 }
 use Step::*;
@@ -40,20 +50,24 @@ fn byte(input: &mut &[u8]) -> Check<u8> {
 /// Each control boundary has an empty relative stack. Both arms are validated.
 pub fn plan(bytes: &[u8]) -> Check<Vec<Step>> {
     if bytes.len() > 65536 || !bytes.starts_with(b"ATAB\x03") { return Err("header"); }
-    functions(&bytes[5..], false)
+    functions(&bytes[5..], 3)
 }
 
-/// v4 adds a declared memory size, loops and host calls. It runs only inside a tenant VM, because
+/// v4 adds a declared memory size, loops and host calls. v5 adds a per-turn input, atomics and a
+/// choice of ordinary or serial turns. It runs only inside a tenant VM, because
 /// a loop may never end and only a host that can interrupt it may run it.
 pub fn plan_tenant(bytes: &[u8]) -> Check<Program> {
-    if bytes.len() > 65536 || !bytes.starts_with(b"ATAB\x04") { return Err("header"); }
+    if bytes.len() > 65536 || !bytes.starts_with(b"ATAB") { return Err("header"); }
+    let version = match bytes.get(4) { Some(&v @ 4..=5) => v, _ => return Err("header") };
     let mut src = &bytes[5..];
     let log2 = byte(&mut src)?;
     if !(8..=20).contains(&log2) { return Err("memory size"); }
-    Ok(Program { memory: 1 << log2, steps: functions(src, true)? })
+    let parallel = version == 5 && match byte(&mut src)? { 0 => true, 1 => false, _ => return Err("turn mode") };
+    Ok(Program { memory: 1 << log2, parallel, steps: functions(src, version)? })
 }
 
-fn functions(mut src: &[u8], v4: bool) -> Check<Vec<Step>> {
+fn functions(mut src: &[u8], version: u8) -> Check<Vec<Step>> {
+    let (v4, v5) = (version >= 4, version >= 5);
     let count = byte(&mut src)? as usize;
     if !(1..=16).contains(&count) { return Err("function count"); }
     let mut functions: Vec<Function> = Vec::new();
@@ -128,6 +142,15 @@ fn functions(mut src: &[u8], v4: bool) -> Check<Vec<Step>> {
                 0x40 if host => { let kind = byte(&mut src)?; code.push(Spawn(kind)); (1,1) }
                 0x41 if host => { code.push(Send); (2,1) }
                 0x42 if host => { code.push(Stop); (1,1) }
+                0x43 if v5 => { code.push(Input); (0,1) }
+                0x50 if v5 => { code.push(AtomicLoad); (1,1) }
+                0x51 if v5 => { code.push(AtomicStore); (2,0) }
+                0x52 if v5 => {
+                    let update = [Rmw::Add, Rmw::And, Rmw::Or, Rmw::Xor, Rmw::Swap];
+                    code.push(AtomicRmw(*update.get(byte(&mut src)? as usize).ok_or("atomic update")?));
+                    (2,1)
+                }
+                0x53 if v5 => { code.push(AtomicCas); (3,1) }
                 255 if depth == 1 && blocks.is_empty() => break,
                 _ => return Err("invalid instruction or control stack"),
             };
