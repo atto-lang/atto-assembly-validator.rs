@@ -65,5 +65,5 @@ fn v5_keeps_loops_and_the_actor_effect() {
 
 #[test]
 fn unknown_versions_are_refused() {
-    for version in 7..=255 { assert!(validate(&module(version, &[0], &ZERO)).is_err()); }
+    for version in 8..=255 { assert!(validate(&module(version, &[0], &ZERO)).is_err()); }
 }

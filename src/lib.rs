@@ -2,7 +2,7 @@
 pub mod structured;
 pub fn validate(bytes: &[u8]) -> Result<(), &'static str> {
     if bytes.get(4) == Some(&3) { return structured::plan(bytes).map(|_| ()); }
-    if matches!(bytes.get(4), Some(4..=6)) { return structured::plan_tenant(bytes).map(|_| ()); }
+    if matches!(bytes.get(4), Some(4..=7)) { return structured::plan_tenant(bytes).map(|_| ()); }
     if bytes.len() > 65536 || !bytes.starts_with(b"ATAB") || !matches!(bytes.get(4), Some(0..=2)) { return Err("header or size"); }
     let mut i = 5;
     let mut depth = 0usize;
