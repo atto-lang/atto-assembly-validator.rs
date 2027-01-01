@@ -69,6 +69,29 @@ pub struct Program {
 }
 use Step::*;
 
+impl Step {
+    /// Whether it reads or writes an actor slot. A backend has to give a program with such a step its slots.
+    pub fn uses_slots(&self) -> bool {
+        // Every step is listed, so that a new one cannot be forgotten.
+        match self {
+            Spawn(_) | Send | Send64 | Stop | Myself => true,
+            Const(_) | Binary(_) | Get(_) | Set(_) | If | Else | End | Load | Store | Loop | BreakIf | EndLoop | Input
+            | AtomicLoad | AtomicStore | AtomicRmw(_) | AtomicCas | Const64(_) | Get64(_) | Set64(_) | Load64 | Store64
+            | Input64 | Binary64(_) | Extend | Narrow | Fail => false,
+        }
+    }
+
+    /// Whether it can change guest memory.
+    pub fn writes_memory(&self) -> bool {
+        match self {
+            Store | Store64 | AtomicStore | AtomicRmw(_) | AtomicCas => true,
+            Const(_) | Binary(_) | Get(_) | Set(_) | If | Else | End | Load | Loop | BreakIf | EndLoop | Spawn(_) | Send
+            | Stop | Myself | Input | AtomicLoad | Const64(_) | Get64(_) | Set64(_) | Load64 | Input64 | Send64
+            | Binary64(_) | Extend | Narrow | Fail => false,
+        }
+    }
+}
+
 struct Function {
     params: Vec<Type>,
     result: Type,

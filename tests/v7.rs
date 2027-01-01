@@ -141,3 +141,18 @@ fn every_cut_is_refused() {
     for end in 0..whole.len() { assert!(!ok(&whole[..end])); }
     assert!(!ok(&[&whole[..], &[0]].concat()));
 }
+
+#[test]
+fn a_backend_learns_which_programs_need_slots_or_write() {
+    // Opcodes that leave an i32 in place of the operands.
+    let cases: [(&[u8], bool, bool); 9] = [
+        (&[0x40, 0], true, false), (&[1, 0, 0, 0, 0, 0x41], true, false), (&[0x43, 0x41], true, false), (&[0x42], true, false),
+        (&[0x44, 1, 0, 0, 0, 0], true, false),
+        (&[0x43, 0x75, 1, 0, 0, 0, 0], false, true), (&[1, 0, 0, 0, 0, 0x31, 1, 0, 0, 0, 0], false, true),
+        (&[1, 0, 0, 0, 0, 0x52, 0], false, true), (&[0x74, 0x73], false, false),
+    ];
+    for (body, slots, writes) in cases {
+        let p = plan_tenant(&entry(I32, &[INT, body])).unwrap();
+        assert_eq!((p.steps.iter().any(Step::uses_slots), p.steps.iter().any(Step::writes_memory)), (slots, writes), "{body:x?}");
+    }
+}
