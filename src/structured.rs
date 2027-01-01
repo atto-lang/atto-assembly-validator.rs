@@ -7,6 +7,8 @@ pub enum Step {
     Loop, BreakIf, EndLoop,
     /// v4 host calls. Actors are named by a slot in a table the guest cannot address.
     Spawn(u8), Send, Stop,
+    /// v6. Put this actor's own reference in a slot.
+    Myself,
     /// v5. The four bytes this turn received.
     Input,
     /// v5. Sequentially consistent, four bytes, naturally aligned.
@@ -20,7 +22,7 @@ pub enum Rmw { Add, And, Or, Xor, Swap }
 /// Number of actor slots each v4 actor owns.
 pub const ACTOR_SLOTS: u32 = 16;
 
-/// A validated v4 or v5 program.
+/// A validated v4, v5 or v6 program.
 #[derive(Clone, Debug)]
 pub struct Program {
     /// Guest memory in bytes, a power of two from 256 to 1 MiB.
@@ -33,6 +35,8 @@ use Step::*;
 
 struct Function {
     params: usize,
+    /// Most values that are ever live in it, counting the functions it calls.
+    height: usize,
     host: bool,
     code: Vec<Step>,
 }
@@ -47,27 +51,29 @@ fn byte(input: &mut &[u8]) -> Check<u8> {
 }
 
 /// Earlier functions only. Fixed disjoint local banks are safe without recursion.
-/// Each control boundary has an empty relative stack. Both arms are validated.
+/// Each control boundary has an empty relative stack. Both arms are validated. In v6 a caller may keep
+/// values below a call's arguments, so a callee's control boundary is empty relative to those.
 pub fn plan(bytes: &[u8]) -> Check<Vec<Step>> {
     if bytes.len() > 65536 || !bytes.starts_with(b"ATAB\x03") { return Err("header"); }
     functions(&bytes[5..], 3)
 }
 
 /// v4 adds a declared memory size, loops and host calls. v5 adds a per-turn input, atomics and a
-/// choice of ordinary or serial turns. It runs only inside a tenant VM, because
-/// a loop may never end and only a host that can interrupt it may run it.
+/// choice of ordinary or serial turns. v6 adds calls inside expressions and an actor's own reference.
+/// They run only inside a tenant VM, because a loop may never end and only a host that can interrupt it
+/// may run it.
 pub fn plan_tenant(bytes: &[u8]) -> Check<Program> {
     if bytes.len() > 65536 || !bytes.starts_with(b"ATAB") { return Err("header"); }
-    let version = match bytes.get(4) { Some(&v @ 4..=5) => v, _ => return Err("header") };
+    let version = match bytes.get(4) { Some(&v @ 4..=6) => v, _ => return Err("header") };
     let mut src = &bytes[5..];
     let log2 = byte(&mut src)?;
     if !(8..=20).contains(&log2) { return Err("memory size"); }
-    let parallel = version == 5 && match byte(&mut src)? { 0 => true, 1 => false, _ => return Err("turn mode") };
+    let parallel = version >= 5 && match byte(&mut src)? { 0 => true, 1 => false, _ => return Err("turn mode") };
     Ok(Program { memory: 1 << log2, parallel, steps: functions(src, version)? })
 }
 
 fn functions(mut src: &[u8], version: u8) -> Check<Vec<Step>> {
-    let (v4, v5) = (version >= 4, version >= 5);
+    let (v4, v5, v6) = (version >= 4, version >= 5, version >= 6);
     let count = byte(&mut src)? as usize;
     if !(1..=16).contains(&count) { return Err("function count"); }
     let mut functions: Vec<Function> = Vec::new();
@@ -84,7 +90,7 @@ fn functions(mut src: &[u8], version: u8) -> Check<Vec<Step>> {
         let mut code = Vec::new();
         for n in (0..params).rev() { code.push(Set(slot(n))); }
         for n in params..params+locals { code.extend([Const(0),Set(slot(n))]); }
-        let mut depth = 0usize;
+        let (mut depth, mut height) = (0usize, 0usize);
         let mut blocks = Vec::new();
         loop {
             let op = byte(&mut src)?;
@@ -104,8 +110,10 @@ fn functions(mut src: &[u8], version: u8) -> Check<Vec<Step>> {
                 }
                 0x22 => {
                     let f = functions.get(byte(&mut src)? as usize).ok_or("call")?;
-                    if depth != f.params { return Err("call stack"); }
+                    let kept = depth.checked_sub(f.params).filter(|&kept| v6 || kept == 0).ok_or("call stack")?;
                     if f.host && !host { return Err("effect"); }
+                    // Values that the caller keeps stay live during the call.
+                    height = height.max(kept + f.height);
                     code.extend_from_slice(&f.code);
                     (f.params,1)
                 }
@@ -142,6 +150,7 @@ fn functions(mut src: &[u8], version: u8) -> Check<Vec<Step>> {
                 0x40 if host => { let kind = byte(&mut src)?; code.push(Spawn(kind)); (1,1) }
                 0x41 if host => { code.push(Send); (2,1) }
                 0x42 if host => { code.push(Stop); (1,1) }
+                0x44 if v6 && host => { code.push(Myself); (1,0) }
                 0x43 if v5 => { code.push(Input); (0,1) }
                 0x50 if v5 => { code.push(AtomicLoad); (1,1) }
                 0x51 if v5 => { code.push(AtomicStore); (2,0) }
@@ -155,9 +164,10 @@ fn functions(mut src: &[u8], version: u8) -> Check<Vec<Step>> {
                 _ => return Err("invalid instruction or control stack"),
             };
             depth = depth.checked_sub(take).ok_or("underflow")? + give;
-            if depth > 256 || code.len() > 4096 || blocks.len() > 32 { return Err("budget"); }
+            height = height.max(depth);
+            if height > 256 || code.len() > 4096 || blocks.len() > 32 { return Err("budget"); }
         }
-        functions.push(Function { params, host, code });
+        functions.push(Function { params, height, host, code });
     }
     if !src.is_empty() { return Err("trailing data"); }
     Ok(functions.pop().ok_or("entry")?.code)
