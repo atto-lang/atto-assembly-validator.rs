@@ -101,6 +101,17 @@ impl Type {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rmw { Add, And, Or, Xor, Swap }
 
+/// Most steps of one body that read or replace the tail of the state.
+pub const KEPT_TAIL_STEPS: usize = 64;
+/// Most steps of one body that read or write an actor slot.
+pub const SLOT_STEPS: usize = 1024;
+/// Most steps of one body that take memory.
+pub const TAKE_STEPS: usize = 2048;
+/// Most steps that the turns and start steps of all programs of a tenant have together.
+pub const TENANT_STEPS: usize = 1 << 18;
+/// Most programs of a tenant.
+pub const TENANT_PROGRAMS: usize = 64;
+
 /// Number of actor slots each actor owns, from v4 on.
 pub const ACTOR_SLOTS: u32 = 16;
 
@@ -158,6 +169,14 @@ pub struct Program {
     pub words: Option<Words>,
 }
 use Step::*;
+
+impl Program {
+    /// The steps of the turn, and those of the start step if there is one.
+    pub fn bodies(&self) -> impl Iterator<Item = &[Step]> {
+        let start = self.words.as_ref().and_then(|words| words.start.as_ref());
+        std::iter::once(&self.steps[..]).chain(start.map(|start| &start.steps[..]))
+    }
+}
 
 impl Step {
     /// Whether it reads or writes an actor slot. A backend has to give a program with such a step its slots.
@@ -284,6 +303,43 @@ pub fn plan_tenant(bytes: &[u8]) -> Check<Program> {
     let tails = (version == 9).then_some(Tails { message: has & 1 != 0, reply: has & 2 != 0, start: start_tail, kept: kept_tail });
     let words = Words { tails, locals, message, reply: turn.results.len() as u8, start };
     Ok(program(I64, I64, turn.code, Some(words)))
+}
+
+/// All programs of a tenant, v3 to v9, where program `n` is actor kind `n`. Checks each of them, that what they start exists
+/// and gets the arguments that it takes, and that a compiler gets no more work than [`TENANT_STEPS`].
+pub fn plan_tenant_module(programs: &[&[u8]]) -> Check<Vec<Program>> {
+    if !(1..=TENANT_PROGRAMS).contains(&programs.len()) { return Err("program count"); }
+    let (mut planned, mut total) = (Vec::<Program>::new(), 0);
+    for bytes in programs {
+        let program = if bytes.get(4) == Some(&3) {
+            Program { memory: 256, parallel: false, message: I32, reply: I32, commits: false, kept: 0, steps: plan(bytes)?, words: None }
+        } else { plan_tenant(bytes)? };
+        total += program.bodies().map(<[Step]>::len).sum::<usize>();
+        if total > TENANT_STEPS { return Err("steps of all programs"); }
+        planned.push(program);
+    }
+    for step in planned.iter().flat_map(Program::bodies).flatten() {
+        let (kind, given) = match *step {
+            Spawn(kind) => (kind, None),
+            SpawnWords(kind, shape) => (kind, Some((shape, None))),
+            SpawnTail(kind, most, shape) => (kind, Some((shape, Some(most)))),
+            _ => continue,
+        };
+        let words = planned.get(usize::from(kind)).ok_or("spawn of an unknown kind")?.words.as_ref();
+        let takes = words.and_then(|words| Some((words.start.as_ref()?.arguments, words.tails.and_then(|tails| tails.start))));
+        // An actor with a start step has to get its arguments, and no other can take them.
+        if given != takes { return Err("spawn with other arguments than the start step takes"); }
+    }
+    Ok(planned)
+}
+
+/// Some steps take a compiler much longer than others, and far longer when there are thousands of them in one body.
+fn cost(code: &[Step]) -> Check<()> {
+    let most = |limit: usize, counts: fn(&Step) -> bool| code.iter().filter(|step| counts(step)).count() <= limit;
+    if !most(KEPT_TAIL_STEPS, |step| matches!(step, KeptTail | KeepTail)) { return Err("steps with the kept tail"); }
+    if !most(SLOT_STEPS, Step::uses_slots) { return Err("steps with an actor slot"); }
+    if !most(TAKE_STEPS, |step| matches!(step, Take)) { return Err("steps that take memory"); }
+    Ok(())
 }
 
 /// Whether a function reads only words that are there, each as what it is.
@@ -478,6 +534,7 @@ fn functions(mut src: &[u8], header: Header) -> Check<Vec<Function>> {
             height = height.max(stack.len());
             if height > 256 || code.len() > budget || blocks.len() > 32 { return Err("budget"); }
         }
+        cost(&code)?;
         types.truncate(params);
         functions.push(Function { params: types, results, height, host, numbers, actors, first, tail, replies, code });
     }
