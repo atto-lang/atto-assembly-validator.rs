@@ -102,11 +102,11 @@ impl Type {
 pub enum Rmw { Add, And, Or, Xor, Swap }
 
 /// Most steps of one body that read or replace the tail of the state.
-pub const KEPT_TAIL_STEPS: usize = 64;
+pub const KEPT_TAIL_STEPS: usize = 16;
 /// Most steps of one body that read or write an actor slot.
 pub const SLOT_STEPS: usize = 1024;
 /// Most steps of one body that take memory.
-pub const TAKE_STEPS: usize = 2048;
+pub const TAKE_STEPS: usize = 1024;
 /// Most steps that the turns and start steps of all programs of a tenant have together.
 pub const TENANT_STEPS: usize = 1 << 18;
 /// Most programs of a tenant.

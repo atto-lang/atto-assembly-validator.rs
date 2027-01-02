@@ -30,9 +30,9 @@ fn a_body_has_few_steps_that_are_slow_to_compile() {
         assert_eq!(refused(&turn(&code.repeat(times))), None, "{why}");
         assert_eq!(refused(&turn(&code.repeat(times + 1))), Some(why));
         // Repeats and calls are copied in place, so they count as often as they run.
-        let repeat = |n: usize| [&[0x26, 32][..], &code.repeat(n), &[0x25]].concat();
-        assert_eq!(refused(&turn(&repeat(times / 32))), None, "{why}");
-        assert_eq!(refused(&turn(&repeat(times / 32 + 1))), Some(why));
+        let repeat = |n: usize| [&[0x26, 8][..], &code.repeat(n), &[0x25]].concat();
+        assert_eq!(refused(&turn(&repeat(times / 8))), None, "{why}");
+        assert_eq!(refused(&turn(&repeat(times / 8 + 1))), Some(why));
         let helper = code.repeat(times / 2);
         assert_eq!(refused(&module(STARTS[0], &[&helper, &[0x22, 0, 0x22, 0]])), None, "{why}");
         assert_eq!(refused(&module(STARTS[0], &[&helper, &[0x22, 0, 0x22, 0, 0x22, 0]])), Some(why));
