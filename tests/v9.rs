@@ -5,10 +5,10 @@ const I64: u8 = 2;
 /// Types of the parameters, of the locals and of the results, whether it may call the host, and the body.
 type F<'a> = (&'a [u8], &'a [u8], &'a [u8], u8, &'a [u8]);
 
-/// What a header says. Memory of 4 KiB, serial, eight words kept, and every tail, unless a test changes it.
+/// What a header says. Memory of 64 KiB, serial, eight words kept, and every tail, unless a test changes it.
 #[derive(Clone, Copy)]
 struct H<'a> { memory: u8, mode: u8, kept: u16, kept_tail: u8, tails: u8, message: &'a [u8], start: u8, start_tail: u8 }
-const ALL: H = H { memory: 12, mode: 1, kept: 64, kept_tail: 16, tails: 3, message: &[I64], start: 2, start_tail: 6 };
+const ALL: H = H { memory: 16, mode: 1, kept: 64, kept_tail: 16, tails: 3, message: &[I64], start: 2, start_tail: 6 };
 
 fn module(h: H, functions: &[F]) -> Vec<u8> {
     let mut b = b"ATAB\x09".to_vec();
@@ -57,7 +57,7 @@ fn a_module_with_every_instruction() {
     let p = plan_tenant(&sample()).unwrap();
     let words = p.words.unwrap();
     assert_eq!(words.tails, Some(Tails { message: true, reply: true, start: Some(6), kept: Some(16) }));
-    assert_eq!((p.memory, p.kept, p.parallel, words.locals, words.reply), (4096, 64, false, 128, 0));
+    assert_eq!((p.memory, p.kept, p.parallel, words.locals, words.reply), (65536, 64, false, 128, 0));
     use Step::*;
     let one = Shape { words: 1, actors: 0 };
     assert!(matches!(p.steps[..], [Const64(1), Take, Const64(1), StoreByte, Const64(1), LoadByte, Release, Used, Release,
@@ -80,7 +80,11 @@ fn a_part_of_a_module_is_none() {
 fn the_header_has_bounds() {
     let plain = H { tails: 0, start: 0, kept: 0, kept_tail: 0, ..ALL };
     for n in 0..=255 {
-        assert_eq!(ok(&turn(H { memory: n, ..ALL }, &[])), (12..=20).contains(&n), "memory {n}");
+        assert_eq!(ok(&turn(H { memory: n, ..plain }, &[])), (12..=20).contains(&n), "memory {n}");
+        // A tail that is kept has to fit in the memory of a turn.
+        assert_eq!(ok(&turn(H { memory: 13, kept_tail: n, ..ALL }, &[])), n == 0 || (6..=13).contains(&n), "kept tail {n}");
+        assert_eq!(ok(&turn(H { memory: 13, kept_tail: 0, start_tail: n, ..ALL }, &[])), (6..=13).contains(&n), "start tail {n}");
+        assert_eq!(ok(&turn(H { memory: 20, kept_tail: n, ..ALL }, &[])), n == 0 || (6..=16).contains(&n), "kept tail {n}");
         assert_eq!(ok(&turn(H { kept_tail: n, ..ALL }, &[])), n == 0 || (6..=16).contains(&n), "kept tail {n}");
         assert_eq!(ok(&turn(H { start_tail: n, ..ALL }, &[])), (6..=16).contains(&n), "start tail {n}");
         assert_eq!(ok(&turn(H { tails: n, ..plain }, &[])), n < 4, "tails {n}");

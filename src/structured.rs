@@ -117,8 +117,10 @@ pub struct Tails {
     /// The same for the state.
     pub kept: Option<u8>,
 }
-/// What the log2 of such a limit may be.
-const TAIL_LOG2: std::ops::RangeInclusive<u8> = 6..=16;
+/// The bit of the first eight bytes of a message that says that it has a tail.
+pub const TAIL_BIT: u64 = 1 << 17;
+/// Whether `n` may be the log2 of such a limit. Such a tail has to fit in the memory of a turn.
+fn tail_limit(n: u8, memory: u8) -> bool { (6..=memory.min(16)).contains(&n) }
 
 /// v8. What a module declares about its messages.
 #[derive(Clone, Debug)]
@@ -245,7 +247,7 @@ pub fn plan_tenant(bytes: &[u8]) -> Check<Program> {
     // From v9 on the state is not part of the memory, which the turns of an actor do not share.
     let (mut kept_tail, mut has) = (None, 0);
     if version == 9 {
-        kept_tail = match byte(&mut src)? { 0 => None, n if TAIL_LOG2.contains(&n) && !parallel => Some(n), _ => return Err("kept tail") };
+        kept_tail = match byte(&mut src)? { 0 => None, n if tail_limit(n, log2) && !parallel => Some(n), _ => return Err("kept tail") };
         has = byte(&mut src)?;
         if has > 3 { return Err("tails"); }
     }
@@ -258,7 +260,7 @@ pub fn plan_tenant(bytes: &[u8]) -> Check<Program> {
     let (mut start_tail, form) = (None, byte(&mut src)?);
     let arguments = match form { 0 => None, 1 => Some(Shape::read(&mut src)?), 2 if version == 9 => Some(Shape::read(&mut src)?), _ => return Err("start step") };
     if form == 2 { start_tail = Some(byte(&mut src)?); }
-    if start_tail.is_some_and(|n| !TAIL_LOG2.contains(&n)) { return Err("start tail"); }
+    if start_tail.is_some_and(|n| !tail_limit(n, log2)) { return Err("start tail"); }
     // Turns that overlap would have to agree which of them starts the actor.
     if parallel && arguments.is_some() { return Err("start step"); }
     let mut functions = functions(src, Header {
