@@ -45,7 +45,7 @@ fn a_module_with_words_and_a_start_step() {
     assert_eq!(start.arguments, pair);
     assert!(matches!(start.steps[..], [Step::Const(1), Step::Receive(1), Step::Const(1), Step::Word(0), Step::Store64,
         Step::First, Step::If, Step::Else, Step::End]));
-    assert_eq!(pair.header(), 0x2_0000_0002);
+    assert_eq!((pair.header(false), pair.header(true), pair.bytes()), (0x2_0000_0002, 0x2_0001_0002, 24));
     assert!(pair.is_actor(1) && !pair.is_actor(0) && !pair.is_actor(2));
 }
 

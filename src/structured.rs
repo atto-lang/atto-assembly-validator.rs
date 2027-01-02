@@ -27,7 +27,7 @@ pub enum Step {
     Receive(u8),
     /// v8. Send words, and start an actor of a kind with words. A reference is given by its slot.
     SendWords(Shape), SpawnWords(u8, Shape),
-    /// v8. Push 1 the first time that the start step runs, and 0 when it runs again after a restart.
+    /// v8. Push 1 until the start step has succeeded once, and 0 when it runs again after a restart.
     First,
 }
 
@@ -43,8 +43,10 @@ pub struct Shape {
 }
 impl Shape {
     /// The first eight bytes of the message. The receiver compares them with its own, so it never takes a number
-    /// for a reference.
-    pub fn header(self) -> u64 { u64::from(self.words) | u64::from(self.actors) << 32 }
+    /// for a reference, nor a message for the arguments of its start step.
+    pub fn header(self, start: bool) -> u64 { u64::from(self.words) | u64::from(start) << 16 | u64::from(self.actors) << 32 }
+    /// Bytes of the whole message.
+    pub fn bytes(self) -> u32 { 8 + 8 * u32::from(self.words) }
     pub fn is_actor(self, word: u8) -> bool { word < self.words && self.actors >> word & 1 == 1 }
     /// Words that hold an i64, as bits.
     fn numbers(self) -> u16 { ((1u32 << self.words) - 1) as u16 & !self.actors }
