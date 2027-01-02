@@ -29,6 +29,23 @@ pub enum Step {
     SendWords(Shape), SpawnWords(u8, Shape),
     /// v8. Push 1 until the start step has succeeded once, and 0 when it runs again after a restart.
     First,
+    /// v9. Pop a size, take so much zeroed memory and push its offset. Push how much is in use, and set that to less.
+    Take, Used, Release,
+    /// v9. One byte, as an i64.
+    LoadByte, StoreByte,
+    /// v9. Copy a range that may overlap its new place, and push how two ranges of one length compare.
+    Copy, Compare,
+    /// v9. Push the length of the tail of the message, or in the start step of the arguments.
+    Tail,
+    /// v9. As `SendWords` and `SpawnWords`, with an offset and a length on top. The second number is the log2 of the most bytes
+    /// that the kind takes.
+    SendTail(Shape), SpawnTail(u8, u8, Shape),
+    /// v9. Pop a length and an offset. They are the tail of the reply.
+    ReplyTail,
+    /// v9. A word of the state, by its number.
+    KeptGet(u16), KeptSet(u16),
+    /// v9. Copy the tail of the state into new memory and push its offset and length. Pop both for a new one.
+    KeptTail, KeepTail,
 }
 
 /// Most words in a message, in the arguments of a start step and in the results of a function.
@@ -90,9 +107,29 @@ pub const ACTOR_SLOTS: u32 = 16;
 /// Most bytes of memory that a v7 actor may keep.
 pub const KEPT_BYTES: u32 = 4096;
 
+/// v9. Which of a module's values have a tail: bytes of a length that only the running program knows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tails {
+    pub message: bool,
+    pub reply: bool,
+    /// The log2 of the most bytes that the arguments of the start step may have as a tail.
+    pub start: Option<u8>,
+    /// The same for the state.
+    pub kept: Option<u8>,
+}
+/// The bit of the first eight bytes of a message that says that it has a tail.
+pub const TAIL_BIT: u64 = 1 << 17;
+/// Whether `n` may be the log2 of such a limit. Such a tail has to fit in the memory of a turn.
+fn tail_limit(n: u8, memory: u8) -> bool { (6..=memory.min(16)).contains(&n) }
+
 /// v8. What a module declares about its messages.
 #[derive(Clone, Debug)]
 pub struct Words {
+    /// v9. Without it the memory belongs to the actor and has a fixed part that is kept. With it the memory belongs to one turn,
+    /// offsets are i64, and the kept words are not part of it.
+    pub tails: Option<Tails>,
+    /// How many locals all functions have together. Each has eight bytes.
+    pub locals: u32,
     pub message: Shape,
     /// How many i64 the turn replies with.
     pub reply: u8,
@@ -102,7 +139,7 @@ pub struct Words {
 #[derive(Clone, Debug)]
 pub struct Start { pub arguments: Shape, pub steps: Vec<Step> }
 
-/// A validated v4 to v8 program.
+/// A validated v4 to v9 program.
 #[derive(Clone, Debug)]
 pub struct Program {
     /// Guest memory in bytes, a power of two from 256 to 1 MiB.
@@ -127,20 +164,24 @@ impl Step {
     pub fn uses_slots(&self) -> bool {
         // Every step is listed, so that a new one cannot be forgotten.
         match self {
-            Spawn(_) | Send | Send64 | Stop | Myself | Receive(_) | SendWords(_) | SpawnWords(..) => true,
+            Spawn(_) | Send | Send64 | Stop | Myself | Receive(_) | SendWords(_) | SpawnWords(..) | SendTail(_)
+            | SpawnTail(..) => true,
             Const(_) | Binary(_) | Get(_) | Set(_) | If | Else | End | Load | Store | Loop | BreakIf | EndLoop | Input
             | AtomicLoad | AtomicStore | AtomicRmw(_) | AtomicCas | Const64(_) | Get64(_) | Set64(_) | Load64 | Store64
-            | Input64 | Binary64(_) | Extend | Narrow | Fail | Word(_) | First => false,
+            | Input64 | Binary64(_) | Extend | Narrow | Fail | Word(_) | First | Take | Used | Release | LoadByte | StoreByte
+            | Copy | Compare | Tail | ReplyTail | KeptGet(_) | KeptSet(_) | KeptTail | KeepTail => false,
         }
     }
 
     /// Whether it can change guest memory.
     pub fn writes_memory(&self) -> bool {
         match self {
-            Store | Store64 | AtomicStore | AtomicRmw(_) | AtomicCas => true,
+            Store | Store64 | AtomicStore | AtomicRmw(_) | AtomicCas | Take | StoreByte | Copy | KeptTail => true,
             Const(_) | Binary(_) | Get(_) | Set(_) | If | Else | End | Load | Loop | BreakIf | EndLoop | Spawn(_) | Send
             | Stop | Myself | Input | AtomicLoad | Const64(_) | Get64(_) | Set64(_) | Load64 | Input64 | Send64
-            | Binary64(_) | Extend | Narrow | Fail | Word(_) | Receive(_) | SendWords(_) | SpawnWords(..) | First => false,
+            | Binary64(_) | Extend | Narrow | Fail | Word(_) | Receive(_) | SendWords(_) | SpawnWords(..) | First
+            | Used | Release | LoadByte | Compare | Tail | SendTail(_) | SpawnTail(..) | ReplyTail | KeptGet(_) | KeptSet(_)
+            | KeepTail => false,
         }
     }
 }
@@ -156,8 +197,14 @@ struct Function {
     numbers: u16,
     actors: u16,
     first: bool,
+    /// v9. The same for the length of the tail and for giving the reply one.
+    tail: bool,
+    replies: bool,
     code: Vec<Step>,
 }
+/// What the header of a module says about its functions.
+#[derive(Clone, Copy)]
+struct Header { version: u8, message: Type, start: bool, kept_words: u16, kept_tail: bool }
 /// Block tag for a loop. Repeat counts stop at 32 and conditionals use 0.
 const LOOP: usize = usize::MAX;
 type Check<T> = Result<T, &'static str>;
@@ -173,21 +220,22 @@ fn byte(input: &mut &[u8]) -> Check<u8> {
 /// values below a call's arguments, so a callee's control boundary is empty relative to those.
 pub fn plan(bytes: &[u8]) -> Check<Vec<Step>> {
     if bytes.len() > 65536 || !bytes.starts_with(b"ATAB\x03") { return Err("header"); }
-    Ok(entry(functions(&bytes[5..], 3, I32, false)?)?.code)
+    Ok(entry(functions(&bytes[5..], Header { version: 3, message: I32, start: false, kept_words: 0, kept_tail: false })?)?.code)
 }
 
 /// v4 adds a declared memory size, loops and host calls. v5 adds a per-turn input, atomics and a
 /// choice of ordinary or serial turns. v6 adds calls inside expressions and an actor's own reference.
 /// v7 adds i64 values, messages of eight bytes and kept state. v8 adds messages of several words, references in them, a start
-/// step, functions with several results and more locals.
+/// step, functions with several results and more locals. v9 gives each turn its own memory, which it takes piece by piece, and
+/// adds tails.
 /// They run only inside a tenant VM, because a loop may never end and only a host that can interrupt it
 /// may run it.
 pub fn plan_tenant(bytes: &[u8]) -> Check<Program> {
     if bytes.len() > 65536 || !bytes.starts_with(b"ATAB") { return Err("header"); }
-    let version = match bytes.get(4) { Some(&v @ 4..=8) => v, _ => return Err("header") };
+    let version = match bytes.get(4) { Some(&v @ 4..=9) => v, _ => return Err("header") };
     let mut src = &bytes[5..];
     let log2 = byte(&mut src)?;
-    if !(8..=20).contains(&log2) { return Err("memory size"); }
+    if !(if version == 9 { 12..=20 } else { 8..=20 }).contains(&log2) { return Err("memory size"); }
     let parallel = version >= 5 && match byte(&mut src)? { 0 => true, 1 => false, _ => return Err("turn mode") };
     let memory = 1 << log2;
     let (mut message, mut kept) = (I32, 0);
@@ -196,29 +244,45 @@ pub fn plan_tenant(bytes: &[u8]) -> Check<Program> {
         kept = u32::from(u16::from_le_bytes([byte(&mut src)?, byte(&mut src)?]));
         if kept % 8 != 0 || kept > KEPT_BYTES.min(memory) || (parallel && kept != 0) { return Err("kept state"); }
     }
+    // From v9 on the state is not part of the memory, which the turns of an actor do not share.
+    let (mut kept_tail, mut has) = (None, 0);
+    if version == 9 {
+        kept_tail = match byte(&mut src)? { 0 => None, n if tail_limit(n, log2) && !parallel => Some(n), _ => return Err("kept tail") };
+        has = byte(&mut src)?;
+        if has > 3 { return Err("tails"); }
+    }
     let program = |message, reply, steps, words| Program { memory, parallel, message, reply, commits: version >= 7, kept, steps, words };
     if version < 8 {
-        let entry = entry(functions(src, version, message, false)?)?;
+        let entry = entry(functions(src, Header { version, message, start: false, kept_words: 0, kept_tail: false })?)?;
         return Ok(program(message, entry.results[0], entry.code, None));
     }
     let message = Shape::read(&mut src)?;
-    let arguments = match byte(&mut src)? { 0 => None, 1 => Some(Shape::read(&mut src)?), _ => return Err("start step") };
+    let (mut start_tail, form) = (None, byte(&mut src)?);
+    let arguments = match form { 0 => None, 1 => Some(Shape::read(&mut src)?), 2 if version == 9 => Some(Shape::read(&mut src)?), _ => return Err("start step") };
+    if form == 2 { start_tail = Some(byte(&mut src)?); }
+    if start_tail.is_some_and(|n| !tail_limit(n, log2)) { return Err("start tail"); }
     // Turns that overlap would have to agree which of them starts the actor.
     if parallel && arguments.is_some() { return Err("start step"); }
-    let mut functions = functions(src, 8, I64, arguments.is_some())?;
+    let mut functions = functions(src, Header {
+        version, message: I64, start: arguments.is_some(), kept_words: (kept / 8) as u16, kept_tail: kept_tail.is_some(),
+    })?;
+    let locals = (functions.len() * places(version)) as u32;
     let turn = functions.pop().ok_or("entry")?;
     if turn.results.contains(&I32) { return Err("reply"); }
     reads(&turn, message, false)?;
+    if turn.tail && has & 1 == 0 || turn.replies != (has & 2 != 0) { return Err("tail"); }
     let start = match arguments {
         None => None,
         Some(arguments) => {
             let step = functions.pop().ok_or("start step")?;
             if !step.results.is_empty() { return Err("start step"); }
             reads(&step, arguments, true)?;
+            if step.tail && start_tail.is_none() || step.replies { return Err("tail"); }
             Some(Start { arguments, steps: step.code })
         }
     };
-    let words = Words { message, reply: turn.results.len() as u8, start };
+    let tails = (version == 9).then_some(Tails { message: has & 1 != 0, reply: has & 2 != 0, start: start_tail, kept: kept_tail });
+    let words = Words { tails, locals, message, reply: turn.results.len() as u8, start };
     Ok(program(I64, I64, turn.code, Some(words)))
 }
 
@@ -235,21 +299,27 @@ fn value_type(src: &mut &[u8], version: u8) -> Check<Type> {
     match byte(src)? { 1 => Ok(I32), 2 if version >= 7 => Ok(I64), _ => Err("type") }
 }
 
+/// How many parameters and locals a function may have.
+fn places(version: u8) -> usize { if version >= 8 { 64 } else { 16 } }
+
 /// The entry is the last function, and the start step, if there is one, is the one before it.
-fn functions(mut src: &[u8], version: u8, message: Type, start: bool) -> Check<Vec<Function>> {
-    let (v4, v5, v6, v7, v8) = (version >= 4, version >= 5, version >= 6, version >= 7, version >= 8);
-    let places = if v8 { 64 } else { 16 };
+fn functions(mut src: &[u8], header: Header) -> Check<Vec<Function>> {
+    let Header { version, message, start, kept_words, kept_tail } = header;
+    let (v4, v5, v6, v7, v8, v9) = (version >= 4, version >= 5, version >= 6, version >= 7, version >= 8, version >= 9);
+    let places = places(version);
+    let (most, budget) = if v9 { (64, 16384) } else { (16, 4096) };
+    let offset = if v9 { I64 } else { I32 };
     let count = byte(&mut src)? as usize;
     // Functions from here on are called by the host alone.
     let roots = 1 + usize::from(start);
-    if !(roots..=16).contains(&count) { return Err("function count"); }
+    if !(roots..=most).contains(&count) { return Err("function count"); }
     let mut functions: Vec<Function> = Vec::new();
     for index in 0..count {
         let params = byte(&mut src)? as usize;
         let locals = byte(&mut src)? as usize;
         let root = index + roots >= count;
         if params + locals > places || (root && params != 0) { return Err("arity"); }
-        let (mut numbers, mut actors, mut first) = (0, 0, false);
+        let (mut numbers, mut actors, mut first, mut tail, mut replies) = (0, 0, false, false, false);
         // Explicit parameter, local and result tags, then sync/no-host effect byte.
         let mut types = Vec::new();
         for _ in 0..params+locals { types.push(value_type(&mut src, version)?); }
@@ -291,7 +361,7 @@ fn functions(mut src: &[u8], version: u8, message: Type, start: bool) -> Check<V
                     // Values that the caller keeps stay live during the call.
                     height = height.max(kept + f.height);
                     code.extend_from_slice(&f.code);
-                    numbers |= f.numbers; actors |= f.actors; first |= f.first;
+                    numbers |= f.numbers; actors |= f.actors; first |= f.first; tail |= f.tail; replies |= f.replies;
                     called = f.params.clone();
                     (&called,&f.results)
                 }
@@ -307,7 +377,7 @@ fn functions(mut src: &[u8], version: u8, message: Type, start: bool) -> Check<V
                         (LOOP,_) => code.push(EndLoop),
                         (times,start) => {
                             let end = code.len();
-                            if end == start || (end-start)*(times-1)+end > 4096 { return Err("repeat budget"); }
+                            if end == start || (end-start)*(times-1)+end > budget { return Err("repeat budget"); }
                             for _ in 1..times { code.extend_from_within(start..end); }
                         }
                     }
@@ -323,8 +393,8 @@ fn functions(mut src: &[u8], version: u8, message: Type, start: bool) -> Check<V
                     blocks.iter_mut().rev().find(|b| b.0 == LOOP).ok_or("break outside loop")?.1 += 1;
                     code.push(BreakIf); (&[I32],&[])
                 }
-                0x30 => { code.push(Load); (&[I32],&[I32]) }
-                0x31 => { code.push(Store); (&[I32,I32],&[]) }
+                0x30 => { code.push(Load); (offset.one(),&[I32]) }
+                0x31 => { code.push(Store); (if v9 { &[I64,I32] } else { &[I32,I32] },&[]) }
                 0x43 if v8 => {
                     let n = byte(&mut src)?;
                     numbers |= 1u16.checked_shl(n.into()).ok_or("word")?;
@@ -350,14 +420,14 @@ fn functions(mut src: &[u8], version: u8, message: Type, start: bool) -> Check<V
                 0x42 if host => { code.push(Stop); (&[I32],&[I32]) }
                 0x44 if v6 && host => { code.push(Myself); (&[I32],&[]) }
                 0x43 if v5 => { code.push(match message { I32 => Input, I64 => Input64 }); (&[],message.one()) }
-                0x50 if v5 => { code.push(AtomicLoad); (&[I32],&[I32]) }
-                0x51 if v5 => { code.push(AtomicStore); (&[I32,I32],&[]) }
-                0x52 if v5 => {
+                0x50 if v5 && !v9 => { code.push(AtomicLoad); (&[I32],&[I32]) }
+                0x51 if v5 && !v9 => { code.push(AtomicStore); (&[I32,I32],&[]) }
+                0x52 if v5 && !v9 => {
                     let update = [Rmw::Add, Rmw::And, Rmw::Or, Rmw::Xor, Rmw::Swap];
                     code.push(AtomicRmw(*update.get(byte(&mut src)? as usize).ok_or("atomic update")?));
                     (&[I32,I32],&[I32])
                 }
-                0x53 if v5 => { code.push(AtomicCas); (&[I32,I32,I32],&[I32]) }
+                0x53 if v5 && !v9 => { code.push(AtomicCas); (&[I32,I32,I32],&[I32]) }
                 0x60 if v7 => {
                     let mut raw = [0;8];
                     for b in &mut raw { *b = byte(&mut src)?; }
@@ -370,8 +440,33 @@ fn functions(mut src: &[u8], version: u8, message: Type, start: bool) -> Check<V
                 }
                 0x72 if v7 => { code.push(Extend); (&[I32],&[I64]) }
                 0x73 if v7 => { code.push(Narrow); (&[I64],&[I32]) }
-                0x74 if v7 => { code.push(Load64); (&[I32],&[I64]) }
-                0x75 if v7 => { code.push(Store64); (&[I32,I64],&[]) }
+                0x74 if v7 => { code.push(Load64); (offset.one(),&[I64]) }
+                0x75 if v7 => { code.push(Store64); (if v9 { &[I64,I64] } else { &[I32,I64] },&[]) }
+                0x76 if v9 => { code.push(LoadByte); (&[I64],&[I64]) }
+                0x77 if v9 => { code.push(StoreByte); (&[I64,I64],&[]) }
+                0x78 if v9 => { code.push(Copy); (&[I64,I64,I64],&[]) }
+                0x79 if v9 => { code.push(Compare); (&[I64,I64,I64],&[I64]) }
+                0x48 if v9 => { code.push(Take); (&[I64],&[I64]) }
+                0x49 if v9 => { code.push(Used); (&[],&[I64]) }
+                0x4a if v9 => { code.push(Release); (&[I64],&[]) }
+                0x4b if v9 => { tail = true; code.push(Tail); (&[],&[I64]) }
+                0x4c | 0x4d if v9 && host => {
+                    let kind = if op == 0x4d { Some((byte(&mut src)?, byte(&mut src)?)) } else { None };
+                    let shape = Shape::read(&mut src)?;
+                    code.push(match kind { Some((kind,most)) => SpawnTail(kind,most,shape), None => SendTail(shape) });
+                    called = vec![I32];
+                    called.extend(shape.operands());
+                    called.extend([I64,I64]);
+                    (&called,&[I32])
+                }
+                0x4e if v9 => { replies = true; code.push(ReplyTail); (&[I64,I64],&[]) }
+                0x54 | 0x55 if v9 => {
+                    let n = u16::from_le_bytes([byte(&mut src)?, byte(&mut src)?]);
+                    if n >= kept_words { return Err("kept word"); }
+                    if op == 0x54 { code.push(KeptGet(n)); (&[],&[I64]) } else { code.push(KeptSet(n)); (&[I64],&[]) }
+                }
+                0x56 if kept_tail => { code.push(KeptTail); (&[],&[I64,I64]) }
+                0x57 if kept_tail => { code.push(KeepTail); (&[I64,I64],&[]) }
                 0x7f if v7 => { code.push(Fail); (&[],&[]) }
                 255 if stack == results && blocks.is_empty() => break,
                 _ => return Err("invalid instruction or control stack"),
@@ -381,10 +476,10 @@ fn functions(mut src: &[u8], version: u8, message: Type, start: bool) -> Check<V
             stack.truncate(rest);
             stack.extend(give);
             height = height.max(stack.len());
-            if height > 256 || code.len() > 4096 || blocks.len() > 32 { return Err("budget"); }
+            if height > 256 || code.len() > budget || blocks.len() > 32 { return Err("budget"); }
         }
         types.truncate(params);
-        functions.push(Function { params: types, results, height, host, numbers, actors, first, code });
+        functions.push(Function { params: types, results, height, host, numbers, actors, first, tail, replies, code });
     }
     if !src.is_empty() { return Err("trailing data"); }
     Ok(functions)
