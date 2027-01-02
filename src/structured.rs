@@ -21,6 +21,44 @@ pub enum Step {
     Extend, Narrow,
     /// v7. End the turn with status 8.
     Fail,
+    /// v8. Push a word of the message, or in the start step of the arguments. An i64.
+    Word(u8),
+    /// v8. Put the actor that such a word refers to in a slot.
+    Receive(u8),
+    /// v8. Send words, and start an actor of a kind with words. A reference is given by its slot.
+    SendWords(Shape), SpawnWords(u8, Shape),
+    /// v8. Push 1 until the start step has succeeded once, and 0 when it runs again after a restart.
+    First,
+}
+
+/// Most words in a message, in the arguments of a start step and in the results of a function.
+pub const WORDS: usize = 16;
+
+/// v8. What a message or the arguments of a start step consist of. Each word is an i64 or refers to an actor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shape {
+    pub words: u8,
+    /// Bit n is set if word n refers to an actor.
+    pub actors: u16,
+}
+impl Shape {
+    /// The first eight bytes of the message. The receiver compares them with its own, so it never takes a number
+    /// for a reference, nor a message for the arguments of its start step.
+    pub fn header(self, start: bool) -> u64 { u64::from(self.words) | u64::from(start) << 16 | u64::from(self.actors) << 32 }
+    /// Bytes of the whole message.
+    pub fn bytes(self) -> u32 { 8 + 8 * u32::from(self.words) }
+    pub fn is_actor(self, word: u8) -> bool { word < self.words && self.actors >> word & 1 == 1 }
+    /// Words that hold an i64, as bits.
+    fn numbers(self) -> u16 { ((1u32 << self.words) - 1) as u16 & !self.actors }
+    fn read(src: &mut &[u8]) -> Check<Shape> {
+        let words = byte(src)?;
+        if words as usize > WORDS { return Err("words"); }
+        let mut actors = 0;
+        for word in 0..words { match byte(src)? { 2 => {} 3 => actors |= 1 << word, _ => return Err("word type") } }
+        Ok(Shape { words, actors })
+    }
+    /// What it takes from the stack: a slot for each reference.
+    fn operands(self) -> impl Iterator<Item = Type> { (0..self.words).map(move |word| if self.is_actor(word) { I32 } else { I64 }) }
 }
 
 /// What a v7 operation does with two i64. The comparisons are signed and give an i32, 0 or 1.
@@ -39,6 +77,7 @@ use Type::{I32, I64};
 impl Type {
     /// Its size in bytes.
     pub fn bytes(self) -> u32 { match self { I32 => 4, I64 => 8 } }
+    fn one(self) -> &'static [Type] { match self { I32 => &[I32], I64 => &[I64] } }
 }
 
 /// What an atomic update does. Each gives the value that was there before.
@@ -51,14 +90,26 @@ pub const ACTOR_SLOTS: u32 = 16;
 /// Most bytes of memory that a v7 actor may keep.
 pub const KEPT_BYTES: u32 = 4096;
 
-/// A validated v4 to v7 program.
+/// v8. What a module declares about its messages.
+#[derive(Clone, Debug)]
+pub struct Words {
+    pub message: Shape,
+    /// How many i64 the turn replies with.
+    pub reply: u8,
+    pub start: Option<Start>,
+}
+/// v8. What an actor does once before its first message, and again after a restart.
+#[derive(Clone, Debug)]
+pub struct Start { pub arguments: Shape, pub steps: Vec<Step> }
+
+/// A validated v4 to v8 program.
 #[derive(Clone, Debug)]
 pub struct Program {
     /// Guest memory in bytes, a power of two from 256 to 1 MiB.
     pub memory: u32,
     /// Turns of one actor may overlap. Always false for v4, whose input arrives in shared memory.
     pub parallel: bool,
-    /// What a message is, and what the turn replies with.
+    /// What a message is, and what the turn replies with. From v8 on `words` says it.
     pub message: Type,
     pub reply: Type,
     /// v7. A turn's state, messages, spawns and stops count only once it returns normally.
@@ -66,6 +117,8 @@ pub struct Program {
     /// v7. The first bytes of memory, which are the actor's state. A multiple of 8, and 0 if turns may overlap.
     pub kept: u32,
     pub steps: Vec<Step>,
+    /// v8.
+    pub words: Option<Words>,
 }
 use Step::*;
 
@@ -74,10 +127,10 @@ impl Step {
     pub fn uses_slots(&self) -> bool {
         // Every step is listed, so that a new one cannot be forgotten.
         match self {
-            Spawn(_) | Send | Send64 | Stop | Myself => true,
+            Spawn(_) | Send | Send64 | Stop | Myself | Receive(_) | SendWords(_) | SpawnWords(..) => true,
             Const(_) | Binary(_) | Get(_) | Set(_) | If | Else | End | Load | Store | Loop | BreakIf | EndLoop | Input
             | AtomicLoad | AtomicStore | AtomicRmw(_) | AtomicCas | Const64(_) | Get64(_) | Set64(_) | Load64 | Store64
-            | Input64 | Binary64(_) | Extend | Narrow | Fail => false,
+            | Input64 | Binary64(_) | Extend | Narrow | Fail | Word(_) | First => false,
         }
     }
 
@@ -87,17 +140,22 @@ impl Step {
             Store | Store64 | AtomicStore | AtomicRmw(_) | AtomicCas => true,
             Const(_) | Binary(_) | Get(_) | Set(_) | If | Else | End | Load | Loop | BreakIf | EndLoop | Spawn(_) | Send
             | Stop | Myself | Input | AtomicLoad | Const64(_) | Get64(_) | Set64(_) | Load64 | Input64 | Send64
-            | Binary64(_) | Extend | Narrow | Fail => false,
+            | Binary64(_) | Extend | Narrow | Fail | Word(_) | Receive(_) | SendWords(_) | SpawnWords(..) | First => false,
         }
     }
 }
 
 struct Function {
     params: Vec<Type>,
-    result: Type,
+    results: Vec<Type>,
     /// Most values that are ever live in it, counting the functions it calls.
     height: usize,
     host: bool,
+    /// v8. Words of the message that it or a function it calls reads, as numbers and as references, and whether one of them
+    /// asks for the first run. Whether they may is known only where the calls start.
+    numbers: u16,
+    actors: u16,
+    first: bool,
     code: Vec<Step>,
 }
 /// Block tag for a loop. Repeat counts stop at 32 and conditionals use 0.
@@ -115,17 +173,18 @@ fn byte(input: &mut &[u8]) -> Check<u8> {
 /// values below a call's arguments, so a callee's control boundary is empty relative to those.
 pub fn plan(bytes: &[u8]) -> Check<Vec<Step>> {
     if bytes.len() > 65536 || !bytes.starts_with(b"ATAB\x03") { return Err("header"); }
-    Ok(functions(&bytes[5..], 3, I32)?.code)
+    Ok(entry(functions(&bytes[5..], 3, I32, false)?)?.code)
 }
 
 /// v4 adds a declared memory size, loops and host calls. v5 adds a per-turn input, atomics and a
 /// choice of ordinary or serial turns. v6 adds calls inside expressions and an actor's own reference.
-/// v7 adds i64 values, messages of eight bytes and kept state.
+/// v7 adds i64 values, messages of eight bytes and kept state. v8 adds messages of several words, references in them, a start
+/// step, functions with several results and more locals.
 /// They run only inside a tenant VM, because a loop may never end and only a host that can interrupt it
 /// may run it.
 pub fn plan_tenant(bytes: &[u8]) -> Check<Program> {
     if bytes.len() > 65536 || !bytes.starts_with(b"ATAB") { return Err("header"); }
-    let version = match bytes.get(4) { Some(&v @ 4..=7) => v, _ => return Err("header") };
+    let version = match bytes.get(4) { Some(&v @ 4..=8) => v, _ => return Err("header") };
     let mut src = &bytes[5..];
     let log2 = byte(&mut src)?;
     if !(8..=20).contains(&log2) { return Err("memory size"); }
@@ -133,34 +192,73 @@ pub fn plan_tenant(bytes: &[u8]) -> Check<Program> {
     let memory = 1 << log2;
     let (mut message, mut kept) = (I32, 0);
     if version >= 7 {
-        message = value_type(&mut src, 7)?;
+        if version == 7 { message = value_type(&mut src, 7)?; }
         kept = u32::from(u16::from_le_bytes([byte(&mut src)?, byte(&mut src)?]));
         if kept % 8 != 0 || kept > KEPT_BYTES.min(memory) || (parallel && kept != 0) { return Err("kept state"); }
     }
-    let entry = functions(src, version, message)?;
-    Ok(Program { memory, parallel, message, reply: entry.result, commits: version >= 7, kept, steps: entry.code })
+    let program = |message, reply, steps, words| Program { memory, parallel, message, reply, commits: version >= 7, kept, steps, words };
+    if version < 8 {
+        let entry = entry(functions(src, version, message, false)?)?;
+        return Ok(program(message, entry.results[0], entry.code, None));
+    }
+    let message = Shape::read(&mut src)?;
+    let arguments = match byte(&mut src)? { 0 => None, 1 => Some(Shape::read(&mut src)?), _ => return Err("start step") };
+    // Turns that overlap would have to agree which of them starts the actor.
+    if parallel && arguments.is_some() { return Err("start step"); }
+    let mut functions = functions(src, 8, I64, arguments.is_some())?;
+    let turn = functions.pop().ok_or("entry")?;
+    if turn.results.contains(&I32) { return Err("reply"); }
+    reads(&turn, message, false)?;
+    let start = match arguments {
+        None => None,
+        Some(arguments) => {
+            let step = functions.pop().ok_or("start step")?;
+            if !step.results.is_empty() { return Err("start step"); }
+            reads(&step, arguments, true)?;
+            Some(Start { arguments, steps: step.code })
+        }
+    };
+    let words = Words { message, reply: turn.results.len() as u8, start };
+    Ok(program(I64, I64, turn.code, Some(words)))
 }
+
+/// Whether a function reads only words that are there, each as what it is.
+fn reads(function: &Function, shape: Shape, start: bool) -> Check<()> {
+    if function.numbers & !shape.numbers() != 0 || function.actors & !shape.actors != 0 { return Err("word"); }
+    if function.first && !start { return Err("first run outside the start step"); }
+    Ok(())
+}
+
+fn entry(mut functions: Vec<Function>) -> Check<Function> { functions.pop().ok_or("entry") }
 
 fn value_type(src: &mut &[u8], version: u8) -> Check<Type> {
     match byte(src)? { 1 => Ok(I32), 2 if version >= 7 => Ok(I64), _ => Err("type") }
 }
 
-/// Gives the entry, which is the last function.
-fn functions(mut src: &[u8], version: u8, message: Type) -> Check<Function> {
-    let (v4, v5, v6, v7) = (version >= 4, version >= 5, version >= 6, version >= 7);
+/// The entry is the last function, and the start step, if there is one, is the one before it.
+fn functions(mut src: &[u8], version: u8, message: Type, start: bool) -> Check<Vec<Function>> {
+    let (v4, v5, v6, v7, v8) = (version >= 4, version >= 5, version >= 6, version >= 7, version >= 8);
+    let places = if v8 { 64 } else { 16 };
     let count = byte(&mut src)? as usize;
-    if !(1..=16).contains(&count) { return Err("function count"); }
+    // Functions from here on are called by the host alone.
+    let roots = 1 + usize::from(start);
+    if !(roots..=16).contains(&count) { return Err("function count"); }
     let mut functions: Vec<Function> = Vec::new();
     for index in 0..count {
         let params = byte(&mut src)? as usize;
         let locals = byte(&mut src)? as usize;
-        if params + locals > 16 || (index+1 == count && params != 0) { return Err("arity"); }
+        let root = index + roots >= count;
+        if params + locals > places || (root && params != 0) { return Err("arity"); }
+        let (mut numbers, mut actors, mut first) = (0, 0, false);
         // Explicit parameter, local and result tags, then sync/no-host effect byte.
         let mut types = Vec::new();
         for _ in 0..params+locals { types.push(value_type(&mut src, version)?); }
-        let result = value_type(&mut src, version)?;
+        let gives = if v8 { byte(&mut src)? as usize } else { 1 };
+        if gives > WORDS { return Err("results"); }
+        let mut results = Vec::new();
+        for _ in 0..gives { results.push(value_type(&mut src, version)?); }
         let host = match byte(&mut src)? { 0 => false, 1 if v4 => true, _ => return Err("effect") };
-        let slot = |n: usize| (index*16+n) as u16;
+        let slot = |n: usize| (index*places+n) as u16;
         let mut code = Vec::new();
         let set = |n: usize| match types[n] { I32 => Set(slot(n)), I64 => Set64(slot(n)) };
         for n in (0..params).rev() { code.push(set(n)); }
@@ -170,35 +268,36 @@ fn functions(mut src: &[u8], version: u8, message: Type) -> Check<Function> {
         loop {
             let op = byte(&mut src)?;
             let depth = stack.len();
-            let called: Vec<Type>;
+            let mut called: Vec<Type>;
             // What it pops, the top one last, and what it pushes.
-            let (take, give): (&[Type], Option<Type>) = match op {
+            let (take, give): (&[Type], &[Type]) = match op {
                 1 => {
                     let mut raw = [0;4];
                     for b in &mut raw { *b = byte(&mut src)?; }
                     code.push(Const(i32::from_le_bytes(raw)));
-                    (&[],Some(I32))
+                    (&[],&[I32])
                 }
-                2..=26 => { code.push(Binary(op)); (&[I32,I32],Some(I32)) }
+                2..=26 => { code.push(Binary(op)); (&[I32,I32],&[I32]) }
                 0x20 | 0x21 => {
                     let n = byte(&mut src)? as usize;
                     let ty = types.get(n..=n).ok_or("local")?;
-                    if op == 0x21 { code.push(set(n)); (ty,None) }
-                    else { code.push(match ty[0] { I32 => Get(slot(n)), I64 => Get64(slot(n)) }); (&[],Some(ty[0])) }
+                    if op == 0x21 { code.push(set(n)); (ty,&[]) }
+                    else { code.push(match ty[0] { I32 => Get(slot(n)), I64 => Get64(slot(n)) }); (&[],ty) }
                 }
                 0x22 => {
-                    let f = functions.get(byte(&mut src)? as usize).ok_or("call")?;
+                    let f = functions[..index.min(count - roots)].get(byte(&mut src)? as usize).ok_or("call")?;
                     let kept = depth.checked_sub(f.params.len()).filter(|&kept| v6 || kept == 0).ok_or("call stack")?;
                     if f.host && !host { return Err("effect"); }
                     // Values that the caller keeps stay live during the call.
                     height = height.max(kept + f.height);
                     code.extend_from_slice(&f.code);
+                    numbers |= f.numbers; actors |= f.actors; first |= f.first;
                     called = f.params.clone();
-                    (&called,Some(f.result))
+                    (&called,&f.results)
                 }
-                0x23 if depth == 1 => { blocks.push((0,0)); code.push(If); (&[I32],None) }
+                0x23 if depth == 1 => { blocks.push((0,0)); code.push(If); (&[I32],&[]) }
                 0x24 if depth == 0 && blocks.last() == Some(&(0,0)) => {
-                    blocks.pop(); blocks.push((0,1)); code.push(Else); (&[],None)
+                    blocks.pop(); blocks.push((0,1)); code.push(Else); (&[],&[])
                 }
                 0x25 if depth == 0 => {
                     match blocks.pop().ok_or("end")? {
@@ -212,50 +311,69 @@ fn functions(mut src: &[u8], version: u8, message: Type) -> Check<Function> {
                             for _ in 1..times { code.extend_from_within(start..end); }
                         }
                     }
-                    (&[],None)
+                    (&[],&[])
                 }
                 0x26 if depth == 0 => {
                     let n = byte(&mut src)? as usize;
                     if !(1..=32).contains(&n) { return Err("repeat count"); }
-                    blocks.push((n,code.len())); (&[],None)
+                    blocks.push((n,code.len())); (&[],&[])
                 }
-                0x27 if v4 && depth == 0 => { blocks.push((LOOP,0)); code.push(Loop); (&[],None) }
+                0x27 if v4 && depth == 0 => { blocks.push((LOOP,0)); code.push(Loop); (&[],&[]) }
                 0x28 if v4 && depth == 1 => {
                     blocks.iter_mut().rev().find(|b| b.0 == LOOP).ok_or("break outside loop")?.1 += 1;
-                    code.push(BreakIf); (&[I32],None)
+                    code.push(BreakIf); (&[I32],&[])
                 }
-                0x30 => { code.push(Load); (&[I32],Some(I32)) }
-                0x31 => { code.push(Store); (&[I32,I32],None) }
-                0x40 if host => { let kind = byte(&mut src)?; code.push(Spawn(kind)); (&[I32],Some(I32)) }
-                0x41 if host && stack.last() == Some(&I64) => { code.push(Send64); (&[I32,I64],Some(I32)) }
-                0x41 if host => { code.push(Send); (&[I32,I32],Some(I32)) }
-                0x42 if host => { code.push(Stop); (&[I32],Some(I32)) }
-                0x44 if v6 && host => { code.push(Myself); (&[I32],None) }
-                0x43 if v5 => { code.push(match message { I32 => Input, I64 => Input64 }); (&[],Some(message)) }
-                0x50 if v5 => { code.push(AtomicLoad); (&[I32],Some(I32)) }
-                0x51 if v5 => { code.push(AtomicStore); (&[I32,I32],None) }
+                0x30 => { code.push(Load); (&[I32],&[I32]) }
+                0x31 => { code.push(Store); (&[I32,I32],&[]) }
+                0x43 if v8 => {
+                    let n = byte(&mut src)?;
+                    numbers |= 1u16.checked_shl(n.into()).ok_or("word")?;
+                    code.push(Word(n)); (&[],&[I64])
+                }
+                0x46 if v8 && host => {
+                    let n = byte(&mut src)?;
+                    actors |= 1u16.checked_shl(n.into()).ok_or("word")?;
+                    code.push(Receive(n)); (&[I32],&[])
+                }
+                0x41 | 0x45 if v8 && host => {
+                    let kind = if op == 0x45 { Some(byte(&mut src)?) } else { None };
+                    let shape = Shape::read(&mut src)?;
+                    code.push(match kind { Some(kind) => SpawnWords(kind,shape), None => SendWords(shape) });
+                    called = vec![I32];
+                    called.extend(shape.operands());
+                    (&called,&[I32])
+                }
+                0x47 if v8 => { first = true; code.push(First); (&[],&[I32]) }
+                0x40 if host => { let kind = byte(&mut src)?; code.push(Spawn(kind)); (&[I32],&[I32]) }
+                0x41 if host && stack.last() == Some(&I64) => { code.push(Send64); (&[I32,I64],&[I32]) }
+                0x41 if host => { code.push(Send); (&[I32,I32],&[I32]) }
+                0x42 if host => { code.push(Stop); (&[I32],&[I32]) }
+                0x44 if v6 && host => { code.push(Myself); (&[I32],&[]) }
+                0x43 if v5 => { code.push(match message { I32 => Input, I64 => Input64 }); (&[],message.one()) }
+                0x50 if v5 => { code.push(AtomicLoad); (&[I32],&[I32]) }
+                0x51 if v5 => { code.push(AtomicStore); (&[I32,I32],&[]) }
                 0x52 if v5 => {
                     let update = [Rmw::Add, Rmw::And, Rmw::Or, Rmw::Xor, Rmw::Swap];
                     code.push(AtomicRmw(*update.get(byte(&mut src)? as usize).ok_or("atomic update")?));
-                    (&[I32,I32],Some(I32))
+                    (&[I32,I32],&[I32])
                 }
-                0x53 if v5 => { code.push(AtomicCas); (&[I32,I32,I32],Some(I32)) }
+                0x53 if v5 => { code.push(AtomicCas); (&[I32,I32,I32],&[I32]) }
                 0x60 if v7 => {
                     let mut raw = [0;8];
                     for b in &mut raw { *b = byte(&mut src)?; }
                     code.push(Const64(i64::from_le_bytes(raw)));
-                    (&[],Some(I64))
+                    (&[],&[I64])
                 }
                 0x61..=0x71 if v7 => {
                     code.push(Binary64(OPS64[op as usize - 0x61]));
-                    (&[I64,I64],Some(if op >= 0x6c { I32 } else { I64 }))
+                    (&[I64,I64],if op >= 0x6c { &[I32] } else { &[I64] })
                 }
-                0x72 if v7 => { code.push(Extend); (&[I32],Some(I64)) }
-                0x73 if v7 => { code.push(Narrow); (&[I64],Some(I32)) }
-                0x74 if v7 => { code.push(Load64); (&[I32],Some(I64)) }
-                0x75 if v7 => { code.push(Store64); (&[I32,I64],None) }
-                0x7f if v7 => { code.push(Fail); (&[],None) }
-                255 if stack == [result] && blocks.is_empty() => break,
+                0x72 if v7 => { code.push(Extend); (&[I32],&[I64]) }
+                0x73 if v7 => { code.push(Narrow); (&[I64],&[I32]) }
+                0x74 if v7 => { code.push(Load64); (&[I32],&[I64]) }
+                0x75 if v7 => { code.push(Store64); (&[I32,I64],&[]) }
+                0x7f if v7 => { code.push(Fail); (&[],&[]) }
+                255 if stack == results && blocks.is_empty() => break,
                 _ => return Err("invalid instruction or control stack"),
             };
             let rest = depth.checked_sub(take.len()).ok_or("underflow")?;
@@ -266,8 +384,8 @@ fn functions(mut src: &[u8], version: u8, message: Type) -> Check<Function> {
             if height > 256 || code.len() > 4096 || blocks.len() > 32 { return Err("budget"); }
         }
         types.truncate(params);
-        functions.push(Function { params: types, result, height, host, code });
+        functions.push(Function { params: types, results, height, host, numbers, actors, first, code });
     }
     if !src.is_empty() { return Err("trailing data"); }
-    functions.pop().ok_or("entry")
+    Ok(functions)
 }
